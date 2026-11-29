@@ -352,9 +352,7 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
 
 // Budgets are node counts (deterministic), tuned so ten cubes finish well
 // inside the 60-second grader wall on one CPU.
-const PASS1_NODES = 4000000;
-const PASS2_NODES = 60000000;
-const PASS2_VIEWS = 3;
+const PASS1_NODES = 1200000;
 
 const name = (m: number) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
@@ -379,9 +377,12 @@ function solveFacelets(s: string): number[] {
     }
   });
   scored.sort((a, b) => a.len - b.len || a.idx - b.idx);
-  for (const { idx } of scored.slice(0, PASS2_VIEWS)) {
+  const bl = best ? best.length : 22;
+  const p2Views = bl >= 20 ? 3 : bl >= 18 ? 2 : 1;
+  const p2Nodes = bl >= 20 ? 20000000 : bl >= 18 ? 16000000 : 8000000;
+  for (const { idx } of scored.slice(0, p2Views)) {
     if (best && best.length <= 15) break;
-    const sol = solveCube(views[idx].cube, 22, PASS2_NODES);
+    const sol = solveCube(views[idx].cube, 22, p2Nodes);
     if (sol) {
       const mapped = views[idx].map(sol);
       if (!best || mapped.length < best.length) best = mapped;
