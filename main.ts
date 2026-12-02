@@ -431,6 +431,7 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
   }
   const fbStart = collectDone ? d1min + 1 : d1min + collectDepth + 1;
   for (let dep = fbStart; dep < bestLen && !halt; dep++) ph1(0, dep, fl0, tw0, sl0, 6);
+  globalNodes += spent;
   return best;
 }
 
@@ -469,7 +470,16 @@ function buildViews(s: string): View[] {
   return views;
 }
 
-function solveViews(views: View[], deep: boolean, deadline = Infinity): number[] {
+// Global node budget for the deepening phase. Node counts are
+// machine-independent, so capping work by nodes (never by the clock)
+// keeps two executions byte-identical.
+let globalNodes = 0;
+const NODE_LIMIT = 280000000;
+const PER_CUBE_CAP = 30000000;
+
+type Ranked = { best: number[] | null; scored: { idx: number; len: number }[] };
+
+function rankViews(views: View[]): Ranked {
   let best: number[] | null = null;
   const scored: { idx: number; len: number }[] = [];
   views.forEach((v, idx) => {
@@ -480,14 +490,19 @@ function solveViews(views: View[], deep: boolean, deadline = Infinity): number[]
       if (!best || mapped.length < best.length) best = mapped;
     }
   });
-  if (!deep) return best ?? [];
   scored.sort((a, b) => a.len - b.len || a.idx - b.idx);
+  return { best, scored };
+}
+
+function deepenViews(views: View[], ranked: Ranked): number[] {
+  let best = ranked.best;
+  const startNodes = globalNodes;
   const bl = best ? best.length : 22;
   const p2Views = bl >= 20 ? 4 : bl >= 18 ? 3 : 2;
   const p2Nodes = bl >= 20 ? 10000000 : bl >= 18 ? 8000000 : 6000000;
-  for (const { idx } of scored.slice(0, p2Views)) {
+  for (const { idx } of ranked.scored.slice(0, p2Views)) {
     if (best && best.length <= 16) break;
-    if (Date.now() > deadline) break;
+    if (globalNodes > NODE_LIMIT || globalNodes - startNodes > PER_CUBE_CAP) break;
     const sol = solveCube(views[idx].cube, 22, p2Nodes);
     if (sol) {
       const mapped = views[idx].map(sol);
@@ -502,6 +517,7 @@ const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(inDir).sort();
 const viewsById = new Map<string, View[]>();
+const rankedById = new Map<string, Ranked>();
 const bestById = new Map<string, number[]>();
 const writeSol = (id: string, sol: number[]) => {
   mkdirSync(join(outDir, id), { recursive: true });
@@ -512,20 +528,20 @@ const writeSol = (id: string, sol: number[]) => {
 for (const id of ids) {
   const views = buildViews(readFileSync(join(inDir, id, 'cube.txt'), 'utf8').trim());
   viewsById.set(id, views);
-  const sol = solveViews(views, false);
+  const ranked = rankViews(views);
+  rankedById.set(id, ranked);
+  const sol = ranked.best ?? [];
   bestById.set(id, sol);
   writeSol(id, sol);
 }
-// Phase B: deepen each instance while the wall-clock budget lasts,
+// Phase B: deepen each instance while the global node budget lasts,
 // worst current solutions first (they gain the most per extra move found).
-const t0 = Date.now();
-const DEEP_DEADLINE_MS = 42000;
 const deepOrder = ids.slice().sort((a, b) => (bestById.get(b)?.length ?? 0) - (bestById.get(a)?.length ?? 0));
 for (const id of deepOrder) {
-  if (Date.now() - t0 > DEEP_DEADLINE_MS) break;
+  if (globalNodes > NODE_LIMIT) break;
   const cur = bestById.get(id)!;
   if (cur.length > 0 && cur.length <= 16) continue;
-  const sol = solveViews(viewsById.get(id)!, true, t0 + DEEP_DEADLINE_MS);
+  const sol = deepenViews(viewsById.get(id)!, rankedById.get(id)!);
   if (sol.length > 0 && (cur.length === 0 || sol.length < cur.length)) {
     bestById.set(id, sol);
     writeSol(id, sol);
