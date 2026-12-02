@@ -254,25 +254,47 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
   const par0 = cParity(cube), cd0 = P_URFDLF.get(cube), e3a0 = P_URUL.get(cube), e3b0 = P_UBDF.get(cube);
   const path = new Int8Array(64);
   let best: number[] | null = null; let bestLen = maxLen + 1; let spent = 0; let halt = false;
+  let capAt = Infinity; let capped = false;
   const d1 = (fl: number, tw: number, sl: number) => Math.max(pSlFl[N_SL1 * fl + sl], pSlTw[N_SL1 * tw + sl], pTwFl[tw * N_FL + fl]);
   const d2 = (ed: number, cd: number, fr: number, par: number) =>
     Math.max(pSlEd[(N_SL2 * ed + fr) * 2 + par], pSlCd[(N_SL2 * cd + fr) * 2 + par]);
 
   const tt2 = new Map<number, number>();
+  const ordM = new Int8Array(64 * 18);
+  const ordB = new Int16Array(64 * 18);
+  const ordFl = new Int32Array(64 * 18);
+  const ordTw = new Int32Array(64 * 18);
+  const ordSl = new Int32Array(64 * 18);
   function ph2(depth: number, togo: number, ed: number, cd: number, fr: number, par: number, last: number): boolean {
     if (++spent > budget) { halt = true; return false; }
+    if (spent > capAt) { capped = true; return false; }
     if (togo === 0) return d2(ed, cd, fr, par) === 0;
     if (d2(ed, cd, fr, par) > togo) return false;
     const key = (((ed * N_CD + cd) * N_SL2 + fr) * 2 + par) * 7 + last;
     const seen = tt2.get(key);
     if (seen !== undefined && seen >= togo) return false;
+    // Try children in order of increasing phase-2 lower bound: solutions at
+    // the target depth surface far earlier than with a fixed move order.
     const nx = NX2[last];
+    const base = depth * 10;
+    let cnt = 0;
     for (let k = 0; k < nx.length; k++) {
-      const m = nx[k]; path[depth] = m;
-      if (ph2(depth + 1, togo - 1, tEd[ed * 18 + m], tCd[cd * 18 + m], tFr[fr * 18 + m], PMOVE[par][m], (m / 3) | 0)) return true;
-      if (halt) return false;
+      const m = nx[k];
+      const b = d2(tEd[ed * 18 + m], tCd[cd * 18 + m], tFr[fr * 18 + m], PMOVE[par][m]);
+      if (b > togo - 1) continue;
+      ordM[base + cnt] = m; ordB[base + cnt] = b; cnt++;
     }
-    if (!halt) tt2.set(key, togo);
+    for (let i = 1; i < cnt; i++) {
+      const m = ordM[base + i], b = ordB[base + i]; let j = i - 1;
+      while (j >= 0 && ordB[base + j] > b) { ordM[base + j + 1] = ordM[base + j]; ordB[base + j + 1] = ordB[base + j]; j--; }
+      ordM[base + j + 1] = m; ordB[base + j + 1] = b;
+    }
+    for (let i = 0; i < cnt; i++) {
+      const m = ordM[base + i]; path[depth] = m;
+      if (ph2(depth + 1, togo - 1, tEd[ed * 18 + m], tCd[cd * 18 + m], tFr[fr * 18 + m], PMOVE[par][m], (m / 3) | 0)) return true;
+      if (halt || capped) return false;
+    }
+    if (!halt && !capped) tt2.set(key, togo);
     return false;
   }
   function tryPh2(len1: number, cd: number, fr: number, par: number, ed: number): void {
@@ -300,7 +322,14 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
   // first: short complete solutions appear early and prune everything else.
   type Entry = { moves: number[]; bound: number; cd: number; fr: number; par: number; ed: number };
   const entries: Entry[] = [];
-  const collectCap = Math.floor(budget / 4);
+  // First-pass calls only rank views and need a fallback solution, so they
+  // collect shallow; deep calls collect far past the minimal phase-1 depth.
+  const collectCap = firstOnly ? Math.floor(budget / 4) : Math.floor(budget * 0.6);
+  const collectDepth = firstOnly ? 1 : 6;
+  // Stop collecting once enough promising entries (bound <= 17) exist: the
+  // interleaved search only needs a few hundred good candidates.
+  let goodEntries = 0;
+  const GOOD_TARGET = 300;
   let collectDone = false;
   function ph1Collect(depth: number, togo: number, fl: number, tw: number, sl: number, last: number): void {
     if (++spent > collectCap) { collectDone = true; return; }
@@ -308,15 +337,44 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
     if (togo === 0) {
       if (dd1 === 0 && (depth === 0 || !INM2[path[depth - 1]])) {
         const [cd, fr, par, ed] = coordsAfter(depth);
-        entries.push({ moves: Array.from(path.subarray(0, depth)), bound: depth + d2(ed, cd, fr, par), cd, fr, par, ed });
+        const bound = depth + d2(ed, cd, fr, par);
+        entries.push({ moves: Array.from(path.subarray(0, depth)), bound, cd, fr, par, ed });
+        if (bound <= 17 && ++goodEntries >= GOOD_TARGET) collectDone = true;
       }
       return;
     }
     if (dd1 > togo) return;
+    // Order children by increasing phase-1 distance so subgroup entries
+    // surface early in the collection budget. Child coordinates are
+    // computed once here and reused by the recursive call.
     const nx = NX1[last];
+    const base = depth * 18;
+    let cnt = 0;
     for (let k = 0; k < nx.length; k++) {
-      const m = nx[k]; path[depth] = m;
-      ph1Collect(depth + 1, togo - 1, tFl[fl * 18 + m], tTw[tw * 18 + m], (tFr[sl * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      const m = nx[k];
+      const cfl = tFl[fl * 18 + m], ctw = tTw[tw * 18 + m], csl = (tFr[sl * 24 * 18 + m] / 24) | 0;
+      // One-table proxy for the phase-1 distance: enough to order children.
+      const b = pTwFl[ctw * N_FL + cfl];
+      if (b > togo - 1) continue;
+      ordM[base + cnt] = m; ordB[base + cnt] = b;
+      ordFl[base + cnt] = cfl; ordTw[base + cnt] = ctw; ordSl[base + cnt] = csl;
+      cnt++;
+    }
+    for (let i = 1; i < cnt; i++) {
+      const m = ordM[base + i], b = ordB[base + i];
+      const cfl = ordFl[base + i], ctw = ordTw[base + i], csl = ordSl[base + i];
+      let j = i - 1;
+      while (j >= 0 && ordB[base + j] > b) {
+        ordM[base + j + 1] = ordM[base + j]; ordB[base + j + 1] = ordB[base + j];
+        ordFl[base + j + 1] = ordFl[base + j]; ordTw[base + j + 1] = ordTw[base + j]; ordSl[base + j + 1] = ordSl[base + j];
+        j--;
+      }
+      ordM[base + j + 1] = m; ordB[base + j + 1] = b;
+      ordFl[base + j + 1] = cfl; ordTw[base + j + 1] = ctw; ordSl[base + j + 1] = csl;
+    }
+    for (let i = 0; i < cnt; i++) {
+      const m = ordM[base + i]; path[depth] = m;
+      ph1Collect(depth + 1, togo - 1, ordFl[base + i], ordTw[base + i], ordSl[base + i], (m / 3) | 0);
       if (collectDone) return;
     }
   }
@@ -340,32 +398,78 @@ function solveCube(cube: Cubie, maxLen: number, budget: number, firstOnly = fals
   }
   const d1min = d1(fl0, tw0, sl0);
   ph1Collect(0, d1min, fl0, tw0, sl0, 6);
-  entries.sort((a, b) => a.bound - b.bound || a.moves.length - b.moves.length);
-  for (const e of entries) {
-    if (halt || e.bound >= bestLen) break;
-    for (let i = 0; i < e.moves.length; i++) path[i] = e.moves[i];
-    tryPh2(e.moves.length, e.cd, e.fr, e.par, e.ed);
+  // A phase 1 longer than minimal often lands on a subgroup entry whose
+  // phase 2 is several moves shorter, so collect several depths past it.
+  for (let dd = 1; dd <= collectDepth; dd++) {
+    ph1Collect(0, d1min + dd, fl0, tw0, sl0, 6);
+    if (collectDone) break;
   }
-  for (let dep = d1min + 1; dep < bestLen && !halt; dep++) ph1(0, dep, fl0, tw0, sl0, 6);
+  entries.sort((a, b) => a.bound - b.bound || a.moves.length - b.moves.length);
+  // Search by increasing TOTAL length across all collected entries: every
+  // entry gets its shot at total L before any entry is tried at L+1, so the
+  // shortest solution is found (and the search can stop) far earlier than
+  // exhausting one entry's depths at a time.
+  const minBound = entries.length ? entries[0].bound : bestLen;
+  for (let total = minBound; total < bestLen && !halt; total++) {
+    for (const e of entries) {
+      if (halt || e.bound > total) break;
+      const len2 = total - e.moves.length;
+      if (len2 < 0 || len2 < d2(e.ed, e.cd, e.fr, e.par)) continue;
+      for (let i = 0; i < e.moves.length; i++) path[i] = e.moves[i];
+      const last = e.moves.length === 0 ? 6 : (path[e.moves.length - 1] / 3) | 0;
+      // Cap each entry's phase-2 attempt so one hard entry cannot starve
+      // the rest; a capped entry is retried at the next total length.
+      capAt = spent + ENTRY_CAP; capped = false;
+      const ok = ph2(e.moves.length, len2, e.ed, e.cd, e.fr, e.par, last);
+      capAt = Infinity;
+      if (ok) {
+        best = Array.from(path.subarray(0, total)); bestLen = total;
+        if (bestLen <= 14 || firstOnly) halt = true;
+        break;
+      }
+    }
+  }
+  const fbStart = collectDone ? d1min + 1 : d1min + collectDepth + 1;
+  for (let dep = fbStart; dep < bestLen && !halt; dep++) ph1(0, dep, fl0, tw0, sl0, 6);
   return best;
 }
 
 // Budgets are node counts (deterministic), tuned so ten cubes finish well
 // inside the 60-second grader wall on one CPU.
-const PASS1_NODES = 1200000;
+const PASS1_NODES = 600000;
+const ENTRY_CAP = 100000;
 
 const name = (m: number) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
-function solveFacelets(s: string): number[] {
-  type View = { cube: Cubie; map: (mv: number[]) => number[] };
-  const views: View[] = [];
-  for (const m of ROT_MATS) {
-    const { str, faceOf } = rotatedView(s, m);
-    views.push({ cube: fromFacelets(str), map: (mv) => mv.map((x) => faceOf[(x / 3) | 0] * 3 + (x % 3)) });
-  }
-  const base = fromFacelets(s);
-  views.push({ cube: invertCube(base), map: (mv) => mv.slice().reverse().map(invMove) });
+type View = { cube: Cubie; map: (mv: number[]) => number[] };
 
+// Rotations sharing the same U/D axis give isomorphic two-phase searches,
+// so only one rotation per axis (plus its inverse) is worth solving.
+const AXIS_MATS: Mat[] = (() => {
+  const picked: Mat[] = [];
+  const seenAxis = new Set<string>();
+  for (const m of ROT_MATS) {
+    const y = applyMat(m, [0, 1, 0]);
+    const axis = y[0] !== 0 ? 'x' : y[1] !== 0 ? 'y' : 'z';
+    if (seenAxis.has(axis)) continue;
+    seenAxis.add(axis); picked.push(m);
+    if (picked.length === 3) break;
+  }
+  return picked;
+})();
+
+function buildViews(s: string): View[] {
+  const views: View[] = [];
+  for (const m of AXIS_MATS) {
+    const { str, faceOf } = rotatedView(s, m);
+    const cube = fromFacelets(str);
+    views.push({ cube, map: (mv) => mv.map((x) => faceOf[(x / 3) | 0] * 3 + (x % 3)) });
+    views.push({ cube: invertCube(cube), map: (mv) => mv.slice().reverse().map(invMove).map((x) => faceOf[(x / 3) | 0] * 3 + (x % 3)) });
+  }
+  return views;
+}
+
+function solveViews(views: View[], deep: boolean, deadline = Infinity): number[] {
   let best: number[] | null = null;
   const scored: { idx: number; len: number }[] = [];
   views.forEach((v, idx) => {
@@ -376,12 +480,14 @@ function solveFacelets(s: string): number[] {
       if (!best || mapped.length < best.length) best = mapped;
     }
   });
+  if (!deep) return best ?? [];
   scored.sort((a, b) => a.len - b.len || a.idx - b.idx);
   const bl = best ? best.length : 22;
-  const p2Views = bl >= 20 ? 3 : bl >= 18 ? 2 : 1;
-  const p2Nodes = bl >= 20 ? 20000000 : bl >= 18 ? 16000000 : 8000000;
+  const p2Views = bl >= 20 ? 4 : bl >= 18 ? 3 : 2;
+  const p2Nodes = bl >= 20 ? 10000000 : bl >= 18 ? 8000000 : 6000000;
   for (const { idx } of scored.slice(0, p2Views)) {
-    if (best && best.length <= 15) break;
+    if (best && best.length <= 16) break;
+    if (Date.now() > deadline) break;
     const sol = solveCube(views[idx].cube, 22, p2Nodes);
     if (sol) {
       const mapped = views[idx].map(sol);
@@ -394,8 +500,34 @@ function solveFacelets(s: string): number[] {
 buildTables();
 const inDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(inDir).sort()) {
-  const sol = solveFacelets(readFileSync(join(inDir, id, 'cube.txt'), 'utf8').trim());
+const ids = readdirSync(inDir).sort();
+const viewsById = new Map<string, View[]>();
+const bestById = new Map<string, number[]>();
+const writeSol = (id: string, sol: number[]) => {
   mkdirSync(join(outDir, id), { recursive: true });
   writeFileSync(join(outDir, id, 'solution.txt'), sol.map(name).join(' ') + '\n');
+};
+// Phase A: a valid solution for every instance first, so a hard time limit
+// can never leave an instance unanswered.
+for (const id of ids) {
+  const views = buildViews(readFileSync(join(inDir, id, 'cube.txt'), 'utf8').trim());
+  viewsById.set(id, views);
+  const sol = solveViews(views, false);
+  bestById.set(id, sol);
+  writeSol(id, sol);
+}
+// Phase B: deepen each instance while the wall-clock budget lasts,
+// worst current solutions first (they gain the most per extra move found).
+const t0 = Date.now();
+const DEEP_DEADLINE_MS = 42000;
+const deepOrder = ids.slice().sort((a, b) => (bestById.get(b)?.length ?? 0) - (bestById.get(a)?.length ?? 0));
+for (const id of deepOrder) {
+  if (Date.now() - t0 > DEEP_DEADLINE_MS) break;
+  const cur = bestById.get(id)!;
+  if (cur.length > 0 && cur.length <= 16) continue;
+  const sol = solveViews(viewsById.get(id)!, true, t0 + DEEP_DEADLINE_MS);
+  if (sol.length > 0 && (cur.length === 0 || sol.length < cur.length)) {
+    bestById.set(id, sol);
+    writeSol(id, sol);
+  }
 }
